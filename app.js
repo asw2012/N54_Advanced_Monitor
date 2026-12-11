@@ -171,6 +171,13 @@ class DemoTransport {
     const bcast = !this.hdr || this.hdr === (p29 ? 'DB33F1' : '7DF');
     const toDme = bcast || (!/nodme/.test(location.search) && this.hdr === (p29 ? 'DA10F1' : '7E0'));
     if (cmd === 'ATZ' || cmd === 'ATWS') this.hdr = undefined;
+    if (this.hdr && /12F1$/.test(this.hdr) && /^(21|22)/.test(cmd)) {
+      const ok = /dmeok/.test(location.search), sid = cmd.slice(0, 2), id = cmd.slice(2);
+      const mbar = Math.round(s.map * 10), w = hex2(mbar >> 8) + hex2(mbar & 255);
+      const blocks = { '2101': '0012AB', '2105': '03E8' + w + '1F40', '2110': '00', '212A': w + '0BB8' };
+      const rr = !ok ? 'NO DATA' : blocks[sid + id] ? hex2(parseInt(sid, 16) + 0x40) + id + blocks[sid + id] : '7F' + sid + (sid === '21' ? '12' : '31');
+      setTimeout(() => this.onData(rr + '\r\r>'), 10); return;
+    }
     if (this.hdr && /12F1$/.test(this.hdr) && /^(3E|1A)/.test(cmd)) {
       const ok = /dmeok/.test(location.search);
       const rr = !ok ? 'NO DATA' : cmd === '3E' ? '7E' : cmd === '1A80' ? '5A80' + [...'7551234'].map((c) => hex2(c.charCodeAt(0))).join('') : '7F1A12';
@@ -480,13 +487,20 @@ async function pollLoop() {
 // ---------------------------------------------------------------- DME access test (read-only)
 const NRC = { '10': 'general reject', '11': 'service not supported', '12': 'sub-function not supported', '13': 'bad length',
   '22': 'conditions not correct', '31': 'request out of range', '33': 'security access denied', '78': 'response pending' };
+async function pauseGauges(label) {
+  running = false; await pollP; setStatus(label, 'busy');
+}
+async function resumeGauges(say) {
+  say('Resetting adapter and resuming gauges…');
+  try { await initElm(); } catch (e) { say('Re-init failed: ' + e.message + '. Tap Disconnect, then Connect.'); }
+  if (elm) { running = true; pollP = pollLoop(); }
+}
 async function dmeTest() {
   const out = $('#dmeResult'); const say = (m) => { out.textContent += m + '\n'; log('[DME test] ' + m); };
   out.textContent = '';
   if (!elm || !running) { say('Connect to the car first (ignition on).'); return; }
   $('#btnDmeTest').disabled = true;
-  running = false; await pollP; // pause gauges
-  setStatus('DME access test…', 'busy');
+  await pauseGauges('DME access test…');
   let heard = false, positive = false;
   const tests = [['3E', 'tester present'], ['1A80', 'identify ECU'], ['1A90', 'read VIN']];
   try {
@@ -515,11 +529,75 @@ async function dmeTest() {
       : heard ? 'RESULT: the DME hears BMW requests but refused these. Promising: send this screenshot.'
       : 'RESULT: no BMW diagnostic answers on this link at this adapter\'s speed.');
   } finally {
-    say('Resetting adapter and resuming gauges…');
-    try { await initElm(); } catch (e) { say('Re-init failed: ' + e.message + '. Tap Disconnect, then Connect.'); }
+    await resumeGauges(say);
     $('#btnDmeTest').disabled = false;
-    if (elm) { running = true; pollP = pollLoop(); }
   }
+}
+
+// ---------------------------------------------------------------- DME identifier scan (read-only)
+let scanStop = false, scanRows = [], scanning = false;
+// 16-bit words (big- or little-endian) that look like an absolute pressure near atmospheric, in mbar or hPa*10
+function pressureCandidates(data) {
+  const out = [];
+  for (let i = 0; i + 1 < data.length; i++) {
+    const be = data[i] * 256 + data[i + 1], le = data[i + 1] * 256 + data[i];
+    if (be >= 850 && be <= 1100) out.push('BE@' + i + '=' + be);
+    if (le >= 850 && le <= 1100 && le !== be) out.push('LE@' + i + '=' + le);
+  }
+  return out;
+}
+async function dmeScan() {
+  const box = $('#scanResult');
+  const svc = $('#scanSvc').value, idLen = svc === '21' ? 1 : 2;
+  const from = parseInt($('#scanFrom').value, 16), to = parseInt($('#scanTo').value, 16);
+  const max = idLen === 1 ? 0xff : 0xffff;
+  box.textContent = '';
+  const say = (m) => { box.textContent += m + '\n'; box.scrollTop = box.scrollHeight; log('[scan] ' + m); };
+  if (!elm || !running) { say('Connect to the car first, engine idling.'); return; }
+  if (!(from >= 0 && to <= max && to >= from)) { say('Range must be hex, from ≤ to, within 00–' + max.toString(16).toUpperCase()); return; }
+  if (to - from > 4095) { say('Please scan at most 4096 IDs at a time.'); return; }
+  scanning = true; scanStop = false; scanRows = [];
+  $('#btnScan').disabled = true;
+  await pauseGauges('Scanning DME…');
+  const refused = {}; let silent = 0, lastHdr = '';
+  const t0 = performance.now();
+  try {
+    for (let id = from; id <= to && !scanStop && elm; id++) {
+      const idHex = id.toString(16).toUpperCase().padStart(idLen * 2, '0');
+      const req = svc + idHex;
+      const hdr = hex2(0x80 + req.length / 2) + '12F1';
+      if (hdr !== lastHdr) { await elm.send('ATSH' + hdr).catch(() => {}); lastHdr = hdr; }
+      const r = await elm.send(req, 900).catch(() => []);
+      const hexs = r.map((l) => l.replace(/\s/g, '').toUpperCase()).filter((l) => /^[0-9A-F]+$/.test(l)).join('');
+      const pos = hex2(parseInt(svc, 16) + 0x40) + idHex;
+      if (hexs.includes(pos)) {
+        const data = toBytes(hexs.slice(hexs.indexOf(pos) + pos.length));
+        const cands = pressureCandidates(data);
+        scanRows.push({ svc, id: idHex, status: 'ok', data: data.map(hex2).join(''), cands });
+        say(svc + ' ' + idHex + ' → ' + data.length + ' bytes: ' + data.map(hex2).join(' ') + (cands.length ? '   ◀ pressure? ' + cands.join(', ') : ''));
+      } else if (hexs.includes('7F' + svc)) {
+        const c = hexs.slice(hexs.indexOf('7F' + svc) + 4, hexs.indexOf('7F' + svc) + 6);
+        refused[c] = (refused[c] || 0) + 1;
+        scanRows.push({ svc, id: idHex, status: 'refused ' + c, data: '', cands: [] });
+      } else { silent++; scanRows.push({ svc, id: idHex, status: 'no answer', data: '', cands: [] }); }
+      if ((id - from) % 16 === 15) setStatus('Scanning DME… ' + idHex + ' (' + scanRows.filter((x) => x.status === 'ok').length + ' found)', 'busy');
+    }
+    const ok = scanRows.filter((x) => x.status === 'ok');
+    say('Done in ' + ((performance.now() - t0) / 1000).toFixed(0) + ' s' + (scanStop ? ' (stopped)' : '') + ': ' + ok.length + ' answered, ' +
+      Object.entries(refused).map(([c, n]) => n + ' refused (' + (NRC[c] || c) + ')').join(', ') + (silent ? ', ' + silent + ' no answer' : '') + '.');
+    say(ok.some((x) => x.cands.length) ? 'Boost candidates flagged with ◀. Tap "Share results" and send the file.' : 'Tap "Share results" and send the file.');
+  } finally {
+    scanning = false; $('#btnScan').disabled = false;
+    await resumeGauges(say);
+  }
+}
+function shareScan() {
+  if (!scanRows.length) { toast('Run a scan first'); return; }
+  const csv = 'service,id,status,data_hex,pressure_candidates\n' + scanRows.map((r) => [r.svc, r.id, r.status, r.data, r.cands.join(' ')].join(',')).join('\n');
+  const fname = 'n54_dme_scan_' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
+  if (NATIVE) { saveNative(fname, csv, null); return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = fname;
+  document.body.appendChild(a); a.click(); a.remove();
 }
 
 // ---------------------------------------------------------------- derived values, peaks, logging
@@ -541,7 +619,7 @@ async function saveNative(fname, csv, n) {
     const r = await Filesystem.writeFile({ path: fname, data: csv, directory: Directory.Cache, encoding: Encoding.UTF8 });
     await Share.share({ title: fname, files: [r.uri], dialogTitle: 'Save or send log' });
   } catch (e) { if (!/cancel/i.test(e.message)) toast('Could not share log: ' + e.message, 6000); return; }
-  toast(n + ' samples saved');
+  toast(n == null ? 'Saved' : n + ' samples saved');
 }
 function toggleRec() {
   if (!rec) { rec = []; rec.t0 = performance.now(); rec.start = new Date(); $('#btnRec').classList.add('rec'); $('#btnRec').textContent = '■ Stop'; return; }
@@ -682,6 +760,10 @@ const TEMPLATE = [{
 
 $('#btnConnect').onclick = () => start(false);
 $('#btnDmeTest').onclick = dmeTest;
+$('#btnScan').onclick = dmeScan;
+$('#btnScanStop').onclick = () => { scanStop = true; };
+$('#btnScanShare').onclick = shareScan;
+$('#scanSvc').onchange = () => { const two = $('#scanSvc').value === '22'; $('#scanFrom').value = two ? '0000' : '00'; $('#scanTo').value = two ? '00FF' : 'FF'; };
 $('#btnDemo').onclick = () => start(true);
 $('#btnRec').onclick = toggleRec;
 $('#btnPeaks').onclick = () => { resetPeaks(); toast('Peaks reset'); };

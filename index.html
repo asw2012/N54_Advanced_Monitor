@@ -101,6 +101,16 @@
       Read-only: "tester present", "identify", "VIN". Gauges pause for ~15 s, then the adapter is reset and they resume.</p>
       <button id="btnDmeTest" class="primary">Test DME access</button>
       <div id="dmeResult" class="term" style="height:auto;min-height:48px;margin-top:8px"></div>
+      <h4>Identifier scan</h4>
+      <p class="note">Read-only: asks the DME for each data identifier in the range and lists the ones that answer.
+      Values that look like a pressure near atmospheric (~1000 mbar) are flagged as boost candidates. Run it with the engine idling.
+      Gauges pause during the scan (about 1 minute for 00–FF).</p>
+      <div class="row">
+        <select id="scanSvc"><option value="21">21 · by local ID (00–FF)</option><option value="22">22 · by common ID (0000–FFFF)</option></select>
+      </div>
+      <div class="row"><input id="scanFrom" value="00" autocapitalize="characters" aria-label="from (hex)"><input id="scanTo" value="FF" autocapitalize="characters" aria-label="to (hex)"></div>
+      <div class="row"><button id="btnScan" class="primary">Start scan</button><button id="btnScanStop">Stop</button><button id="btnScanShare">Share results</button></div>
+      <div id="scanResult" class="term" style="height:auto;max-height:50vh;min-height:48px"></div>
     </div>
 
     <div class="tab" id="tab-term" hidden>
