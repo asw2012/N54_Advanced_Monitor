@@ -32,7 +32,7 @@
     <h2>Boost</h2>
     <svg viewBox="0 0 200 130" class="gauge" id="gBoost"></svg>
     <div class="readout"><span id="vBoost">--</span><small id="uBoost">psi</small></div>
-    <div class="sub"><span id="tgtWrap">target <span id="vBoostT">--</span> · </span>peak <span id="pBoost">--</span><span id="capNote"></span></div>
+    <div class="sub"><span id="preWrap" style="display:none">pre-TB <span id="vPre">--</span> · </span><span id="tgtWrap">target <span id="vBoostT">--</span> · </span>peak <span id="pBoost">--</span><span id="capNote"></span></div>
   </section>
 
   <section class="tile" id="tRail">
@@ -87,6 +87,12 @@
     </div>
 
     <div class="tab" id="tab-dme" hidden>
+      <h4>Live boost from the DME</h4>
+      <p class="note">Reads true boost, target boost and wastegate duty straight from the MSD80 (BMW measurement IDs
+      5A2D manifold, 5A2C pre-throttle, 5AB0 target, 5AAB/5AAC wastegates). Read-only. Run it once with the engine idling:
+      it tries the ways the DME may accept, shows the values, and switches the gauges to the one that works.</p>
+      <div class="row"><button id="btnLive" class="primary">Find live boost</button><button id="btnLiveOff">Turn off</button></div>
+      <div id="liveResult" class="term" style="height:auto;max-height:50vh;min-height:48px;margin-top:8px"></div>
       <p class="note">Custom channels override the standard OBD value for a gauge. Use them to read the MSD80/MSD81 DME directly
       (e.g. header <code>6F1</code>, CAN extended address <code>12</code>, receive <code>612</code>).
       The app never ships guessed DME identifiers. Add ones you have verified for your DME software. Each entry:
