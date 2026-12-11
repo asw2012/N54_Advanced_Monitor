@@ -156,6 +156,7 @@ class DemoTransport {
     if (/^01[0-9A-F]{2}[1-9]$/.test(cmd)) {
       if (/nodigit/.test(location.search)) { setTimeout(() => this.onData('?\r\r>'), 15); return; }
       cmd = cmd.slice(0, 4);
+      if (/cap/.test(location.search) && ['010B', '0123'].includes(cmd)) { setTimeout(() => this.onData('7F0112\r\r>'), 15); return; }
     }
     let r = 'OK';
     const s = this.sim();
@@ -262,7 +263,7 @@ const PIDS = {
   } },
 };
 let sup = new Set();
-let respDigit = ''; // '1' = ELM returns after the first reply instead of waiting for more modules
+let respDigit = '', slowPid = new Set(); // '1' = ELM returns after the first reply instead of waiting for more modules
 // Some DMEs (e.g. the N54's MSD80) clamp PID 0B: it flat-lines at one value under boost. Learn that ceiling.
 let mapMax = 0, mapMaxHits = 0;
 function noteMap(v) {
@@ -366,7 +367,7 @@ async function initElm() {
   if (!sup.has(0x23) && !sup.has(0x59) && !customFor('rail')) toast('ECU does not report a standard rail-pressure PID. Add a BMW DME channel in Menu → BMW DME.', 7000);
   // Speed: ask the adapter to stop after the first reply (both the DME and transmission answer some PIDs,
   // and by default the adapter waits to see whether more modules reply). Only used if the adapter accepts it.
-  respDigit = '';
+  respDigit = ''; slowPid = new Set();
   const fastTest = await elm.send('010C1', 2000).catch(() => []);
   if (bytesAfter(fastTest, '410C') && !fastTest.some((l) => /\?/.test(l))) { respDigit = '1'; log('Fast mode: on'); }
   else log('Fast mode: not supported by adapter (' + fastTest.join(' ') + ')');
@@ -379,8 +380,15 @@ const customFor = (target) => (S.custom || []).find((c) => c.target === target &
 async function readPid(pid) {
   const h = hex2(pid);
   try {
-    const r = await elm.send('01' + h + respDigit, 1200);
-    const d = bytesAfter(r, '41' + h);
+    const fast = respDigit && !slowPid.has(pid);
+    let r = await elm.send('01' + h + (fast ? respDigit : ''), 1200);
+    let d = bytesAfter(r, '41' + h);
+    if ((!d || !d.length) && fast) {
+      // Another module (e.g. the transmission) replied first, often with a 'not supported' 7F, so the adapter
+      // stopped before the DME answered. Use normal mode for this PID from now on.
+      slowPid.add(pid); log('PID ' + h + ': fast mode got "' + r.join(' ') + '", using normal mode');
+      r = await elm.send('01' + h, 1200); d = bytesAfter(r, '41' + h);
+    }
     if (!d || !d.length) { fails[pid] = (fails[pid] || 0) + 1; return; }
     fails[pid] = 0; PIDS[pid].f(d);
   } catch (e) { fails[pid] = (fails[pid] || 0) + 1; }
