@@ -175,7 +175,7 @@ class DemoTransport {
     if (this.hdr && /12F1$/.test(this.hdr) && /^(21|22|2C|30)/.test(cmd) && /dmeok/.test(location.search)) {
       // MSD80 measurement IDs (hPa / 0.0390625, % * 65536/100)
       const hp = (kpa) => w(kpa * 10 / 0.0390625), pc = (x) => w(x * 655.36);
-      const mw = { '5A2D': hp(s.rpm < 1000 ? 35 : s.map), '5A2C': hp(Math.max(98.3, s.map)), '5AB0': hp(s.tgt), '5AAB': pc(s.wgc), '5AAC': pc(s.wgc + 2), '5801': b(101) };
+      const mw = { '5A2D': hp(s.rpm < 1000 ? 35 : s.map), '5A2C': hp(Math.max(98.3, s.map)), '5AB0': hp(s.tgt), '5AAB': pc(s.wgc), '5AAC': pc(s.wgc + 2), '5801': b(101), '5A2F': w(s.rail / 0.53067) };
       let rr;
       if (cmd.startsWith('22') && mw[cmd.slice(2)] && !/no22/.test(location.search)) rr = '62' + cmd.slice(2) + mw[cmd.slice(2)];
       else if (cmd.startsWith('22') && /no22/.test(location.search)) rr = '7F2212';
@@ -183,6 +183,7 @@ class DemoTransport {
       else if (cmd === '30B601') rr = '70B601' + mw['5AAB'];
       else if (cmd === '30B701') rr = '70B701' + mw['5AAC'];
       else if (cmd === '2CF004') { this.ddli = []; rr = '6CF0'; }
+      else if (/^2CF002/.test(cmd) && /one/.test(location.search) && (this.ddli || []).length) rr = '7F2C50';
       else if (/^2CF002/.test(cmd) && mw[cmd.slice(10, 14)]) { (this.ddli ||= []).push(cmd.slice(10, 14)); rr = '6CF0'; }
       else if (cmd === '21F0') rr = this.ddli && this.ddli.length ? '61F0' + this.ddli.map((k) => mw[k]).join('') : '7F2122';
       else if (/^(21|22|2C|30)/.test(cmd) && !/^(2101|2105|2110|212A)$/.test(cmd)) rr = '7F' + cmd.slice(0, 2) + (cmd.startsWith('21') ? '12' : '31');
@@ -478,7 +479,7 @@ async function pollLoop() {
     if (!ct.has('rpm')) fast.push(0x0c);
     if (live) { /* boost, target and wastegates come from the DME */ }
     else if (!ct.has('boost')) { if (usable(0x70)) fast.push(0x70); else if (usable(0x87)) fast.push(0x87); else fast.push(0x0b); }
-    if (!ct.has('rail')) { if (usable(0x59)) fast.push(0x59); else if (usable(0x23)) fast.push(0x23); }
+    if (!ct.has('rail') && !liveRail() && !(live && n % 2)) { if (usable(0x59)) fast.push(0x59); else if (usable(0x23)) fast.push(0x23); }
     if (!live && !ct.has('wg1') && usable(0x72)) fast.push(0x72);
     const slow = [];
     if (!ct.has('coolant')) slow.push(0x05);
@@ -549,20 +550,54 @@ async function readTarget() {
   if (!d || d.length < 2) return false;
   V.boostT = P16(d, 0) * 0.00390625; return true;
 }
+// Several values in one F0 block (one request instead of four). Entries the DME refuses are skipped.
+const BLK = [
+  { id: '5AB0', n: 'target', f: (r) => { V.boostT = r * 0.00390625; } },
+  { id: '5AAB', n: 'wastegate 1', f: (r) => { V.wg1 = r * 100 / 65536; SRC.wg = 'DME'; } },
+  { id: '5AAC', n: 'wastegate 2', f: (r) => { V.wg2 = r * 100 / 65536; SRC.wg = 'DME'; } },
+  { id: '5A2F', n: 'rail', f: (r) => { V.rail = r * 0.53067216873168945; SRC.rail = 'DME'; } },
+];
+async function defineBlock(ids, byIndex) {
+  await kwp('2CF004');
+  const got = []; let pos = 1;
+  for (const id of ids) {
+    const h = await kwp('2CF002' + hex2(byIndex ? got.length + 1 : pos) + '02' + id + '01');
+    if (h.includes('6CF0')) { got.push(id); pos += 2; } else log('[live] block entry ' + id + ': ' + descr(h, '2C'));
+  }
+  if (!got.length) return null;
+  const d = kwpData(await kwp('21F0'), '61F0');
+  if (!d || d.length < got.length * 2) { log('[live] block read: ' + (d ? d.length + ' bytes for ' + got.length + ' entries' : 'no data')); return null; }
+  return got;
+}
+async function setupBlock(L) {
+  let got = await defineBlock(BLK.map((b) => b.id), false);
+  if (got && got.length === 1) { const g2 = await defineBlock(BLK.map((b) => b.id), true); if (g2 && g2.length > 1) { got = g2; L.blockIdx = true; } else got = await defineBlock(['5AB0'], false); }
+  L.block = got || []; saveS();
+  log('[live] F0 block: ' + (L.block.join(' ') || 'none') + (L.blockIdx ? ' (by index)' : ''));
+  return got;
+}
+async function readBlock(L) {
+  const d = kwpData(await kwp('21F0'), '61F0');
+  if (!d || d.length < L.block.length * 2) return false;
+  L.block.forEach((id, i) => BLK.find((b) => b.id === id).f(P16(d, i * 2)));
+  return true;
+}
 let ddliOk = false, liveN = 0, liveCyc = 0;
 async function readLive() {
   const L = S.dme; if (!L) return;
   try {
     const r = await runJob(JOBS.sdf2);
     if (r.d) { JOBS.sdf2.f(r.d); L._fail = 0; } else L._fail = (L._fail || 0) + 1;
-    const extra = liveCyc++ % 2 === 1; // wastegates and target every other cycle: keeps boost and RPM fast
-    if (L.wg && extra) for (const j of [JOBS.lds1, JOBS.lds2]) { const x = await runJob(j); if (x.d) j.f(x.d); }
-    if (L.tgt && extra) {
-      if (!ddliOk && liveN++ % 20 === 0) ddliOk = await ddliDefineTarget();
-      if (ddliOk && !(await readTarget())) ddliOk = false;
-    }
+    if (L.block === undefined) { await setupBlock(L); ddliOk = !!(L.block && L.block.length); }
+    if (L.block && L.block.length) {
+      if (!ddliOk) ddliOk = !!(await defineBlock(L.block, !!L.blockIdx));
+      if (ddliOk && !(await readBlock(L))) ddliOk = false;
+      const extra = liveCyc++ % 3 === 2;
+      if (L.wg && extra && !L.block.includes('5AAB')) for (const j of [JOBS.lds1, JOBS.lds2]) { const x = await runJob(j); if (x.d) j.f(x.d); }
+    } else if (L.wg && liveCyc++ % 3 === 2) for (const j of [JOBS.lds1, JOBS.lds2]) { const x = await runJob(j); if (x.d) j.f(x.d); }
   } catch { L._fail = (L._fail || 0) + 1; }
 }
+const liveRail = () => S.dme && S.dme.block && S.dme.block.includes('5A2F') && (S.dme._fail || 0) < 6;
 // Header for standard PIDs while DME live is on.
 async function stdHeader() {
   const want = S.dme && S.dme.std;
@@ -601,7 +636,7 @@ async function findLive() {
       if (ok) { std = hdr; break; }
     }
     if (boostOk && std) {
-      S.dme = { mode: '30', std, wg, tgt }; saveS();
+      S.dme = { mode: '30', std, wg, tgt }; saveS(); // block (F0) is set up on the first poll cycle
       say('RESULT: live boost ON. Atmospheric ' + (V.baro * 10).toFixed(0) + ' hPa' + (wg ? ', wastegates ON' : '') + (tgt ? ', target ON' : '') + '. Go for a drive.');
     } else {
       V.pre = V.boostT = V.wg1 = V.wg2 = null; SRC.wg = '–';
@@ -734,7 +769,9 @@ function shareScan() {
 }
 
 // ---------------------------------------------------------------- derived values, peaks, logging
-const boostKpa = () => (V.map == null ? null : V.map - V.baro);
+// The MSD80's manifold value tops out near 120 kPa absolute; under boost (throttle open) the pre-throttle sensor is the real boost.
+const effMap = () => (V.map != null && V.pre != null && SRC.boost === 'DME' && V.map > V.baro + 3 ? Math.max(V.map, V.pre) : V.map);
+const boostKpa = () => { const m = effMap(); return m == null ? null : m - V.baro; };
 const boostTKpa = () => (V.boostT == null ? null : V.boostT - V.baro);
 let rec = null;
 function sample() {
@@ -744,7 +781,7 @@ function sample() {
   if (V.cool != null) PK.cool = Math.max(PK.cool, V.cool);
   if (V.rail != null && V.rpm > 400) PK.railMin = Math.min(PK.railMin, V.rail);
   if (rec) rec.push([((performance.now() - rec.t0) / 1000).toFixed(3), V.rpm?.toFixed(0), b?.toFixed(1), boostTKpa()?.toFixed(1),
-    V.rail?.toFixed(0), V.cool?.toFixed(0), V.wg1?.toFixed(1), V.wg2?.toFixed(1), V.wg1c?.toFixed(1), V.wg2c?.toFixed(1), boostCapped() ? 1 : 0, V.pre == null ? '' : (V.pre - V.baro).toFixed(1), SRC.boost].map((x) => x ?? '').join(','));
+    V.rail?.toFixed(0), V.cool?.toFixed(0), V.wg1?.toFixed(1), V.wg2?.toFixed(1), V.wg1c?.toFixed(1), V.wg2c?.toFixed(1), boostCapped() ? 1 : 0, V.pre == null ? '' : (V.pre - V.baro).toFixed(1), SRC.boost, V.map == null ? '' : (V.map - V.baro).toFixed(1)].map((x) => x ?? '').join(','));
 }
 async function saveNative(fname, csv, n) {
   const { Filesystem, Directory, Encoding, Share } = NATIVE;
@@ -759,7 +796,7 @@ function toggleRec() {
   const rows = rec; rec = null;
   $('#btnRec').classList.remove('rec'); $('#btnRec').textContent = '● Rec';
   if (!rows.length) return toast('Nothing recorded');
-  const csv = 'time_s,rpm,boost_kpa,boost_target_kpa,rail_kpa,coolant_c,wg1_pct,wg2_pct,wg1_cmd_pct,wg2_cmd_pct,boost_capped,pre_throttle_kpa,boost_source\n' + rows.join('\n');
+  const csv = 'time_s,rpm,boost_kpa,boost_target_kpa,rail_kpa,coolant_c,wg1_pct,wg2_pct,wg1_cmd_pct,wg2_cmd_pct,boost_capped,pre_throttle_kpa,boost_source,manifold_kpa\n' + rows.join('\n');
   const fname = 'n54_log_' + rows.start.toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
   if (NATIVE) { saveNative(fname, csv, rows.length); return; }
   const a = document.createElement('a');
