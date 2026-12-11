@@ -15,7 +15,7 @@ try { S = { ...DEFAULTS, ...JSON.parse(localStorage.getItem('n54set') || '{}') }
 const saveS = () => { try { localStorage.setItem('n54set', JSON.stringify(S)); } catch {} };
 
 // ---------------------------------------------------------------- live state (metric internally)
-const V = { rpm: null, map: null, pre: null, baro: 101.3, boostT: null, rail: null, cool: null,
+const V = { rpm: null, map: null, pre: null, iat: null, baro: 101.3, boostT: null, rail: null, cool: null,
   wg1: null, wg2: null, wg1c: null, wg2c: null };
 const SRC = { rail: '–', wg: '–', boost: '–' };
 const PK = {};
@@ -169,15 +169,19 @@ class DemoTransport {
     if (cmd === 'ATH1') this.h1 = true; else if (cmd === 'ATH0') this.h1 = false;
     if (cmd.startsWith('ATSH')) this.hdr = cmd.slice(4);
     const kl = /kline/.test(location.search);
-    const bcast = !this.hdr || this.hdr === (p29 ? 'DB33F1' : '7DF') || (kl && /^C[0-9A-F]33F1$/.test(this.hdr)) || (kl && /12F1$/.test(this.hdr));
+    const bcast = !this.hdr || this.hdr === (p29 ? 'DB33F1' : '7DF') || (kl && /^C[0-9A-F]33F1$/.test(this.hdr)) ;
     const toDme = bcast || (!/nodme/.test(location.search) && this.hdr === (p29 ? 'DA10F1' : '7E0'));
     if (cmd === 'ATZ' || cmd === 'ATWS') this.hdr = undefined;
     if (this.hdr && /12F1$/.test(this.hdr) && /^(21|22|2C|30)/.test(cmd) && /dmeok/.test(location.search)) {
       // MSD80 measurement IDs (hPa / 0.0390625, % * 65536/100)
       const hp = (kpa) => w(kpa * 10 / 0.0390625), pc = (x) => w(x * 655.36);
-      const mw = { '5A2D': hp(s.rpm < 1000 ? 35 : s.map), '5A2C': hp(Math.max(101, s.map)), '5AB0': hp(s.tgt), '5AAB': pc(s.wgc), '5AAC': pc(s.wgc + 2), '5801': b(101) };
+      const mw = { '5A2D': hp(s.rpm < 1000 ? 35 : s.map), '5A2C': hp(Math.max(98.3, s.map)), '5AB0': hp(s.tgt), '5AAB': pc(s.wgc), '5AAC': pc(s.wgc + 2), '5801': b(101) };
       let rr;
       if (cmd.startsWith('22') && mw[cmd.slice(2)] && !/no22/.test(location.search)) rr = '62' + cmd.slice(2) + mw[cmd.slice(2)];
+      else if (cmd.startsWith('22') && /no22/.test(location.search)) rr = '7F2212';
+      else if (cmd === '301901') rr = '701901' + mw['5A2C'] + mw['5A2D'] + '02AB';
+      else if (cmd === '30B601') rr = '70B601' + mw['5AAB'];
+      else if (cmd === '30B701') rr = '70B701' + mw['5AAC'];
       else if (cmd === '2CF004') { this.ddli = []; rr = '6CF0'; }
       else if (/^2CF002/.test(cmd) && mw[cmd.slice(10, 14)]) { (this.ddli ||= []).push(cmd.slice(10, 14)); rr = '6CF0'; }
       else if (cmd === '21F0') rr = this.ddli && this.ddli.length ? '61F0' + this.ddli.map((k) => mw[k]).join('') : '7F2122';
@@ -502,16 +506,22 @@ async function pollLoop() {
   }
 }
 
-// ---------------------------------------------------------------- DME live values (MSD80 measurement IDs, read-only)
-// From BMW's MSD80 job description: 16-bit values, hPa = raw * 0.0390625 (pressures), % = raw * 100/65536 (wastegate PWM).
-const MW = [
-  { id: '5A2D', n: 'manifold (after throttle)', len: 2, f: (r) => { V.map = r * 0.00390625; SRC.boost = 'DME'; } },
-  { id: '5A2C', n: 'pre-throttle', len: 2, f: (r) => { V.pre = r * 0.00390625; } },
-  { id: '5AB0', n: 'target boost', len: 2, f: (r) => { V.boostT = r * 0.00390625; } },
-  { id: '5AAB', n: 'wastegate 1 PWM', len: 2, f: (r) => { V.wg1 = r * 100 / 65536; SRC.wg = 'DME'; } },
-  { id: '5AAC', n: 'wastegate 2 PWM', len: 2, f: (r) => { V.wg2 = r * 100 / 65536; SRC.wg = 'DME'; } },
-  { id: '5801', n: 'ambient pressure', len: 1, f: (r) => { if (r > 50 && r < 115) V.baro = r; } },
-];
+// ---------------------------------------------------------------- DME live values (MSD80, read-only)
+// From BMW's MSD80 job description. Pressures: hPa = raw * 0.0390625. Wastegate PWM: % = raw * 100/65536.
+// On the user's 2007 MSD80 (K-line): 22xxxx is refused, but the status jobs (30 xx 01 = report current state) answer.
+const P16 = (d, i) => d[i] * 256 + d[i + 1];
+const JOBS = {
+  sdf2: { req: '301901', n: 'STATUS_SDF2 boost', len: 4, f: (d) => {
+    V.pre = P16(d, 0) * 0.00390625; V.map = P16(d, 2) * 0.00390625; SRC.boost = 'DME';
+    if (d.length >= 6) { const t = P16(d, 4); V.iat = (t > 32767 ? t - 65536 : t) / 10; }
+    // closed throttle at idle / engine off: pre-throttle pressure = atmospheric
+    if ((V.rpm || 0) < 1100 && V.map < 75 && V.pre > 60 && V.pre < 110) V.baro = V.baro + (V.pre - V.baro) * 0.3;
+    else if ((V.rpm || 0) < 50 && V.pre > 60 && V.pre < 110) V.baro = V.pre;
+  }, show: (d) => 'pre-throttle ' + (P16(d, 0) * 0.0390625).toFixed(0) + ' hPa, manifold ' + (P16(d, 2) * 0.0390625).toFixed(0) + ' hPa' +
+    (d.length >= 6 ? ', intake ' + (((P16(d, 4) > 32767 ? P16(d, 4) - 65536 : P16(d, 4))) / 10).toFixed(1) + ' °C' : '') },
+  lds1: { req: '30B601', n: 'wastegate 1', len: 2, f: (d) => { V.wg1 = P16(d, 0) * 100 / 65536; SRC.wg = 'DME'; }, show: (d) => (P16(d, 0) * 100 / 65536).toFixed(1) + ' %' },
+  lds2: { req: '30B701', n: 'wastegate 2', len: 2, f: (d) => { V.wg2 = P16(d, 0) * 100 / 65536; SRC.wg = 'DME'; }, show: (d) => (P16(d, 0) * 100 / 65536).toFixed(1) + ' %' },
+};
 const kwpHdr = (req) => hex2(0x80 + req.length / 2) + '12F1';
 let rawHdr = null; // header set by kwp(); null = unknown
 async function kwp(req, ms = 1500) {
@@ -523,51 +533,37 @@ async function kwp(req, ms = 1500) {
 const kwpData = (hexs, pos) => (hexs.includes(pos) ? toBytes(hexs.slice(hexs.indexOf(pos) + pos.length)) : null);
 const kwpNrc = (hexs, sid) => { const i = hexs.indexOf('7F' + sid); return i >= 0 ? hexs.slice(i + 4, i + 6) : null; };
 const descr = (hexs, sid) => { const c = kwpNrc(hexs, sid); return c ? 'refused ' + c + ' (' + (NRC[c] || '?') + ')' : hexs ? 'answer ' + hexs : 'no answer'; };
-function applyMw(m, bytes) { const raw = m.len === 2 ? bytes[0] * 256 + bytes[1] : bytes[0]; m.f(raw); return raw; }
-const mwShow = (m, raw) => m.id + ' ' + m.n + ': ' + (m.len === 2 ? raw * 0.0390625 : raw).toFixed(m.id.startsWith('5AA') ? 0 : 1) +
-  (m.id.startsWith('5AA') ? ' raw → ' + (raw * 100 / 65536).toFixed(1) + ' %' : m.len === 2 ? ' hPa' : ' kPa');
-
-// Dynamically defined local identifier F0: one request returns every value.
-const ddliEntries = () => { let pos = 1; return MW.map((m) => { const e = '2CF002' + hex2(pos) + hex2(m.len) + m.id + '01'; pos += m.len; return e; }); };
-async function ddliDefine(say = () => {}) {
-  let h = await kwp('2CF004');
-  say('clear F0: ' + (h.includes('6CF0') ? 'ok' : descr(h, '2C')));
-  for (const e of ddliEntries()) {
-    h = await kwp(e);
-    if (!h.includes('6CF0')) { say('define ' + e + ': ' + descr(h, '2C')); return false; }
-  }
-  say('defined F0 with ' + MW.length + ' values');
-  return true;
+async function runJob(j) {
+  const h = await kwp(j.req);
+  const d = kwpData(h, hex2(parseInt(j.req.slice(0, 2), 16) + 0x40) + j.req.slice(2));
+  return { h, d: d && d.length >= j.len ? d : null };
 }
-let ddliOk = false;
-async function readDdli() {
-  const h = await kwp('21F0');
-  const d = kwpData(h, '61F0');
-  const need = MW.reduce((a, m) => a + m.len, 0);
-  if (!d || d.length < need) return false;
-  let i = 0; for (const m of MW) { applyMw(m, d.slice(i, i + m.len)); i += m.len; }
-  return true;
+// Target boost (5AB0) through a one-entry dynamically defined local identifier F0 (temporary, cleared at ignition off).
+async function ddliDefineTarget(say = () => {}) {
+  let h = await kwp('2CF004'); say('clear F0: ' + (h.includes('6CF0') ? 'ok' : descr(h, '2C')));
+  h = await kwp('2CF00201025AB001'); say('define F0 = 5AB0 target: ' + (h.includes('6CF0') ? 'ok' : descr(h, '2C')));
+  return h.includes('6CF0');
 }
-let liveN = 0;
+async function readTarget() {
+  const d = kwpData(await kwp('21F0'), '61F0');
+  if (!d || d.length < 2) return false;
+  V.boostT = P16(d, 0) * 0.00390625; return true;
+}
+let ddliOk = false, liveN = 0, liveCyc = 0;
 async function readLive() {
   const L = S.dme; if (!L) return;
   try {
-    if (L.mode === 'ddli') {
-      if (!ddliOk) ddliOk = await ddliDefine();
-      if (ddliOk && await readDdli()) { L._fail = 0; return; }
-      ddliOk = false; L._fail = (L._fail || 0) + 1;
-    } else {
-      let ok = 0;
-      for (const m of MW) {
-        if (m.id === '5801' && liveN++ % 12) continue;
-        const d = kwpData(await kwp('22' + m.id), '62' + m.id);
-        if (d && d.length >= m.len) { applyMw(m, d); ok++; }
-      }
-      L._fail = ok ? 0 : (L._fail || 0) + 1;
+    const r = await runJob(JOBS.sdf2);
+    if (r.d) { JOBS.sdf2.f(r.d); L._fail = 0; } else L._fail = (L._fail || 0) + 1;
+    const extra = liveCyc++ % 2 === 1; // wastegates and target every other cycle: keeps boost and RPM fast
+    if (L.wg && extra) for (const j of [JOBS.lds1, JOBS.lds2]) { const x = await runJob(j); if (x.d) j.f(x.d); }
+    if (L.tgt && extra) {
+      if (!ddliOk && liveN++ % 20 === 0) ddliOk = await ddliDefineTarget();
+      if (ddliOk && !(await readTarget())) ddliOk = false;
     }
   } catch { L._fail = (L._fail || 0) + 1; }
 }
-// Header for standard PIDs while DME live is on: physical to the DME (no transmission replies) or the K-line default.
+// Header for standard PIDs while DME live is on.
 async function stdHeader() {
   const want = S.dme && S.dme.std;
   if (want && rawHdr !== want) { await elm.send('ATSH' + want).catch(() => {}); rawHdr = want; }
@@ -580,62 +576,44 @@ async function findLive() {
   $('#btnLive').disabled = true;
   await pauseGauges('Finding live boost…');
   rawHdr = null;
-  const found = {};
-  const plausible = () => V.map > 15 && V.map < 300 && V.pre > 60 && V.pre < 300 && V.pre > V.map - 15; // kPa absolute
-  let mode = null;
+  let boostOk = false, wg = false, tgt = false, std = null;
   try {
-    say('1) Read by ID (service 22)');
-    let n22 = 0;
-    for (const m of MW) {
-      const h = await kwp('22' + m.id);
-      const d = kwpData(h, '62' + m.id);
-      if (d && d.length >= m.len) { say('  ' + mwShow(m, applyMw(m, d))); n22++; } else say('  ' + m.id + ': ' + descr(h, '22'));
+    const r = await runJob(JOBS.sdf2);
+    if (r.d) {
+      say('Boost (30 19 01): ' + r.d.map(hex2).join(' ') + ' → ' + JOBS.sdf2.show(r.d));
+      const pre = P16(r.d, 0) * 0.00390625, man = P16(r.d, 2) * 0.00390625;
+      boostOk = man > 15 && man < 300 && pre > 60 && pre < 300;
+      if (boostOk) { V.baro = pre < 110 && man < 75 ? pre : V.baro; JOBS.sdf2.f(r.d); }
+    } else say('Boost (30 19 01): ' + descr(r.h, '30'));
+    for (const j of [JOBS.lds1, JOBS.lds2]) {
+      const x = await runJob(j);
+      say(j.n + ' (' + j.req.slice(0, 2) + ' ' + j.req.slice(2, 4) + ' 01): ' + (x.d ? x.d.map(hex2).join(' ') + ' → ' + j.show(x.d) : descr(x.h, '30')));
+      if (x.d) wg = true;
     }
-    if (n22 && plausible()) mode = '22';
-
-    say('2) Measurement block (2C/21 F0)');
-    if (await ddliDefine((m) => say('  ' + m))) {
-      const h = await kwp('21F0');
-      const d = kwpData(h, '61F0');
-      say('  read F0: ' + (d ? d.map(hex2).join(' ') : descr(h, '21')));
-      if (d && d.length >= MW.reduce((a, m) => a + m.len, 0)) {
-        let i = 0; for (const m of MW) { say('  ' + mwShow(m, applyMw(m, d.slice(i, i + m.len)))); i += m.len; }
-        if (plausible()) mode = 'ddli';
-      }
+    if (await ddliDefineTarget((m) => say(m))) {
+      tgt = await readTarget();
+      say('target boost (21 F0): ' + (tgt ? (V.boostT * 10).toFixed(0) + ' hPa' : 'no data'));
     }
-
-    if (!mode) {
-      say('3) Status job STATUS_SDF2 (30 19 01, report only)');
-      const h = await kwp('301901');
-      const d = kwpData(h, '701901');
-      if (d && d.length >= 4) {
-        const a = (d[0] * 256 + d[1]) * 0.0390625, b = (d[2] * 256 + d[3]) * 0.0390625;
-        say('  raw ' + d.map(hex2).join(' ') + ' → pre-throttle ' + a.toFixed(0) + ' hPa, manifold ' + b.toFixed(0) + ' hPa (layout guessed)');
-      } else say('  ' + descr(h, '30'));
-    }
-
-    // Can standard PIDs go to the DME directly? (avoids the transmission's replies)
-    let std = null;
-    for (const hdr of ['8212F1', 'C133F1']) {
+    for (const hdr of ['C133F1', '8212F1']) {
       await elm.send('ATSH' + hdr).catch(() => {}); rawHdr = hdr;
       const ok = bytesAfter(await elm.send('010C', 2000).catch(() => []), '410C');
       say('standard PIDs with header ' + hdr + ': ' + (ok ? 'ok' : 'no answer'));
       if (ok) { std = hdr; break; }
     }
-    if (!(mode && std)) { V.pre = V.boostT = V.wg1 = V.wg2 = null; SRC.wg = '–'; }
-    if (mode && std) {
-      S.dme = { mode, std }; saveS();
-      say('RESULT: live boost ON (' + (mode === 'ddli' ? 'measurement block' : 'read by ID') + '). Manifold ' +
-        (V.map * 10).toFixed(0) + ' hPa, pre-throttle ' + (V.pre * 10).toFixed(0) + ' hPa, ambient ' + V.baro + ' kPa. Go for a drive.');
-    } else if (mode) say('RESULT: DME values work, but standard PIDs did not answer afterwards. Not switched on. Send a screenshot.');
-    else say('RESULT: no plausible live values yet. Send a screenshot of this box.');
+    if (boostOk && std) {
+      S.dme = { mode: '30', std, wg, tgt }; saveS();
+      say('RESULT: live boost ON. Atmospheric ' + (V.baro * 10).toFixed(0) + ' hPa' + (wg ? ', wastegates ON' : '') + (tgt ? ', target ON' : '') + '. Go for a drive.');
+    } else {
+      V.pre = V.boostT = V.wg1 = V.wg2 = null; SRC.wg = '–';
+      say(boostOk ? 'RESULT: boost works but standard PIDs did not answer afterwards. Not switched on. Send a screenshot.' : 'RESULT: no plausible boost values. Send a screenshot of this box.');
+    }
   } finally {
     await resumeGauges(say);
     $('#btnLive').disabled = false;
   }
 }
 function liveOff() {
-  delete S.dme; saveS(); ddliOk = false; V.pre = null;
+  delete S.dme; saveS(); ddliOk = false; V.pre = V.boostT = V.wg1 = V.wg2 = null; SRC.wg = '–';
   $('#liveResult').textContent = 'Live DME boost off. Reconnect to go back to standard OBD only.\n';
 }
 
