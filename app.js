@@ -25,9 +25,10 @@ function resetLive() {
   for (const k in smooth) delete smooth[k];
   for (const k in fails) delete fails[k];
   for (const c of S.custom || []) c._fail = 0;
+  mapMax = 0; mapMaxHits = 0;
   resetPeaks();
 }
-const resetPeaks = () => Object.assign(PK, { rpm: 0, boost: -99, cool: -99, railMin: Infinity });
+const resetPeaks = () => Object.assign(PK, { rpm: 0, boost: -99, boostCapped: false, cool: -99, railMin: Infinity });
 resetPeaks();
 
 // ---------------------------------------------------------------- terminal log
@@ -151,12 +152,17 @@ class DemoTransport {
     return { rpm, map: 101 + boostKpa, tgt: 101 + tgt, rail, cool: this.cool, wgc, wga };
   }
   write(str) {
-    const cmd = str.trim().toUpperCase().replace(/\s/g, '');
+    let cmd = str.trim().toUpperCase().replace(/\s/g, '');
+    if (/^01[0-9A-F]{2}[1-9]$/.test(cmd)) {
+      if (/nodigit/.test(location.search)) { setTimeout(() => this.onData('?\r\r>'), 15); return; }
+      cmd = cmd.slice(0, 4);
+    }
     let r = 'OK';
     const s = this.sim();
     const b = (n) => hex2(Math.max(0, Math.min(255, Math.round(n))));
     const w = (n) => { n = Math.max(0, Math.min(65535, Math.round(n))); return hex2(n >> 8) + hex2(n & 255); };
     const SUP = new Set([0x05, 0x0b, 0x0c, 0x0d, 0x11, 0x20, 0x23, 0x33, 0x40, 0x60, 0x70, 0x72]);
+    if (/cap/.test(location.search)) [0x33, 0x70, 0x72].forEach((x) => SUP.delete(x)); // like the user's 2007 335i
     const bitmap = (base) => { let v = 0; for (let i = 1; i <= 32; i++) if (SUP.has(base + i)) v |= 1 << (32 - i); return (v >>> 0).toString(16).toUpperCase().padStart(8, '0'); };
     const p29 = /p29/.test(location.search);
     if (cmd === 'ATH1') this.h1 = true; else if (cmd === 'ATH0') this.h1 = false;
@@ -172,7 +178,7 @@ class DemoTransport {
     else if (/^01(00|20|40|60)$/.test(cmd)) r = '41' + cmd.slice(2) + bitmap(parseInt(cmd.slice(2), 16));
     else if (cmd === '010C') r = '410C' + w(s.rpm * 4);
     else if (cmd === '0105') r = '4105' + b(s.cool + 40);
-    else if (cmd === '010B') r = '410B' + b(s.map);
+    else if (cmd === '010B') r = '410B' + b(/cap/.test(location.search) ? Math.min(120, s.map) : s.map);
     else if (cmd === '0133') r = '413365';
     else if (cmd === '0123') r = '4123' + w(s.rail / 10);
     else if (cmd === '0170') r = '4170' + '03' + w(s.tgt * 32) + w(s.map * 32) + '0000' + '0000' + '00';
@@ -240,7 +246,7 @@ const toBytes = (h) => { const out = []; for (let i = 0; i + 1 < h.length; i += 
 const PIDS = {
   0x0c: { n: 'RPM', f: (d) => { V.rpm = (d[0] * 256 + d[1]) / 4; } },
   0x05: { n: 'Coolant', f: (d) => { V.cool = d[0] - 40; } },
-  0x0b: { n: 'MAP', f: (d) => { V.map = d[0]; SRC.boost = 'MAP'; } },
+  0x0b: { n: 'MAP', f: (d) => { V.map = d[0]; SRC.boost = 'MAP'; noteMap(d[0]); } },
   0x33: { n: 'Baro', f: (d) => { if (d[0] > 50) V.baro = d[0]; } },
   0x87: { n: 'MAP ext', f: (d) => { if (d[0] & 1) { V.map = (d[1] * 256 + d[2]) / 32; SRC.boost = 'MAP+'; } } },
   0x70: { n: 'Boost ctl', f: (d) => {
@@ -256,6 +262,16 @@ const PIDS = {
   } },
 };
 let sup = new Set();
+let respDigit = ''; // '1' = ELM returns after the first reply instead of waiting for more modules
+// Some DMEs (e.g. the N54's MSD80) clamp PID 0B: it flat-lines at one value under boost. Learn that ceiling.
+let mapMax = 0, mapMaxHits = 0;
+function noteMap(v) {
+  if (S.mapCap && v > S.mapCap) { S.mapCap = 0; saveS(); } // saw a higher value: it isn't a cap
+  if (v < V.baro + 5) return;
+  if (v > mapMax) { mapMax = v; mapMaxHits = 1; } else if (v === mapMax) mapMaxHits++;
+  if (mapMaxHits >= 3 && S.mapCap !== mapMax) { S.mapCap = mapMax; saveS(); log('MAP PID appears capped at ' + mapMax + ' kPa'); }
+}
+const boostCapped = () => SRC.boost === 'MAP' && S.mapCap > 0 && V.map != null && V.map >= S.mapCap;
 const fails = {};
 
 // ---------------------------------------------------------------- connection lifecycle
@@ -348,6 +364,12 @@ async function initElm() {
   $('#supportInfo').textContent = 'Modules: ' + (ecus.join(', ') || '?') + (STD_HDR.cra ? ' (using DME ' + STD_HDR.cra + ')' : ' (broadcast)') + '. ECU supports: ' + (has.join(', ') || 'none') + '. Not reported: ' + (miss.join(', ') || 'none') + '.';
   log('Supported PIDs: ' + [...sup].map(hex2).join(' '));
   if (!sup.has(0x23) && !sup.has(0x59) && !customFor('rail')) toast('ECU does not report a standard rail-pressure PID. Add a BMW DME channel in Menu → BMW DME.', 7000);
+  // Speed: ask the adapter to stop after the first reply (both the DME and transmission answer some PIDs,
+  // and by default the adapter waits to see whether more modules reply). Only used if the adapter accepts it.
+  respDigit = '';
+  const fastTest = await elm.send('010C1', 2000).catch(() => []);
+  if (bytesAfter(fastTest, '410C') && !fastTest.some((l) => /\?/.test(l))) { respDigit = '1'; log('Fast mode: on'); }
+  else log('Fast mode: not supported by adapter (' + fastTest.join(' ') + ')');
   setStatus('Connected · ' + tr.name, 'on');
 }
 
@@ -357,7 +379,7 @@ const customFor = (target) => (S.custom || []).find((c) => c.target === target &
 async function readPid(pid) {
   const h = hex2(pid);
   try {
-    const r = await elm.send('01' + h, 1200);
+    const r = await elm.send('01' + h + respDigit, 1200);
     const d = bytesAfter(r, '41' + h);
     if (!d || !d.length) { fails[pid] = (fails[pid] || 0) + 1; return; }
     fails[pid] = 0; PIDS[pid].f(d);
@@ -427,6 +449,9 @@ async function pollLoop() {
     if (custom.length) for (const c of custom) { if (!running) return; await readCustom(c); }
 
     // Safety net: if the directly-addressed DME stops answering RPM, go back to broadcast.
+    if ((fails[0x0c] || 0) >= 4 && respDigit) {
+      log('No answers in fast mode, turning it off', 'err'); respDigit = ''; fails[0x0c] = 0;
+    }
     if ((fails[0x0c] || 0) >= 4 && STD_HDR !== BCAST_HDR) {
       log('No answers on ' + STD_HDR.header + ', reverting to broadcast', 'err');
       STD_HDR = BCAST_HDR; fails[0x0c] = 0; curHdr = null;
@@ -445,11 +470,11 @@ let rec = null;
 function sample() {
   const b = boostKpa();
   if (V.rpm != null) PK.rpm = Math.max(PK.rpm, V.rpm);
-  if (b != null) PK.boost = Math.max(PK.boost, b);
+  if (b != null && b >= PK.boost) { PK.boost = b; PK.boostCapped = boostCapped(); }
   if (V.cool != null) PK.cool = Math.max(PK.cool, V.cool);
   if (V.rail != null && V.rpm > 400) PK.railMin = Math.min(PK.railMin, V.rail);
   if (rec) rec.push([((performance.now() - rec.t0) / 1000).toFixed(3), V.rpm?.toFixed(0), b?.toFixed(1), boostTKpa()?.toFixed(1),
-    V.rail?.toFixed(0), V.cool?.toFixed(0), V.wg1?.toFixed(1), V.wg2?.toFixed(1), V.wg1c?.toFixed(1), V.wg2c?.toFixed(1)].map((x) => x ?? '').join(','));
+    V.rail?.toFixed(0), V.cool?.toFixed(0), V.wg1?.toFixed(1), V.wg2?.toFixed(1), V.wg1c?.toFixed(1), V.wg2c?.toFixed(1), boostCapped() ? 1 : 0].map((x) => x ?? '').join(','));
 }
 async function saveNative(fname, csv, n) {
   const { Filesystem, Directory, Encoding, Share } = NATIVE;
@@ -464,7 +489,7 @@ function toggleRec() {
   const rows = rec; rec = null;
   $('#btnRec').classList.remove('rec'); $('#btnRec').textContent = '● Rec';
   if (!rows.length) return toast('Nothing recorded');
-  const csv = 'time_s,rpm,boost_kpa,boost_target_kpa,rail_kpa,coolant_c,wg1_pct,wg2_pct,wg1_cmd_pct,wg2_cmd_pct\n' + rows.join('\n');
+  const csv = 'time_s,rpm,boost_kpa,boost_target_kpa,rail_kpa,coolant_c,wg1_pct,wg2_pct,wg1_cmd_pct,wg2_cmd_pct,boost_capped\n' + rows.join('\n');
   const fname = 'n54_log_' + rows.start.toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
   if (NATIVE) { saveNative(fname, csv, rows.length); return; }
   const a = document.createElement('a');
@@ -544,13 +569,16 @@ function render() {
 
   const bk = sm('boost', boostKpa());
   const b = bk == null ? null : U.boost(bk);
-  $('#vBoost').textContent = fmt(b, U.boostDp());
+  const capped = boostCapped();
+  $('#vBoost').textContent = fmt(b, U.boostDp()) + (capped && b != null ? '+' : '');
+  $('#capNote').textContent = S.mapCap ? ' · OBD max ' + fmt(U.boost(S.mapCap - V.baro), U.boostDp()) : '';
   const bPsi = bk == null ? null : bk * 0.145038;
-  G.boost.set(b, bPsi > S.warnBoost ? 'var(--bad)' : bPsi > 0.5 ? 'var(--ok)' : '');
+  G.boost.set(b, bPsi > S.warnBoost ? 'var(--bad)' : capped ? 'var(--warn)' : bPsi > 0.5 ? 'var(--ok)' : '');
   const bt = boostTKpa();
   G.boost.target(bt == null ? null : U.boost(bt));
   $('#vBoostT').textContent = fmt(bt == null ? null : U.boost(bt), U.boostDp());
-  $('#pBoost').textContent = PK.boost > -99 ? fmt(U.boost(PK.boost), U.boostDp()) : '--';
+  $('#tgtWrap').style.display = bt == null ? 'none' : '';
+  $('#pBoost').textContent = PK.boost > -99 ? fmt(U.boost(PK.boost), U.boostDp()) + (PK.boostCapped ? '+' : '') : '--';
   cls($('#tBoost'), bPsi != null && bPsi > S.warnBoost ? 'alarm' : '');
 
   const rk = sm('rail', V.rail, 0.5);
