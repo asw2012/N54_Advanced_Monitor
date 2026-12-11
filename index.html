@@ -96,6 +96,11 @@
       <textarea id="customJson" spellcheck="false" rows="12"></textarea>
       <div class="row"><button id="btnSaveCustom" class="primary">Save channels</button><button id="btnTemplate">Insert template</button></div>
       <p class="note" id="customErr"></p>
+      <h4>DME access test</h4>
+      <p class="note">Checks whether the engine computer (address 12) answers BMW diagnostic requests through this adapter.
+      Read-only: "tester present", "identify", "VIN". Gauges pause for ~15 s, then the adapter is reset and they resume.</p>
+      <button id="btnDmeTest" class="primary">Test DME access</button>
+      <div id="dmeResult" class="term" style="height:auto;min-height:48px;margin-top:8px"></div>
     </div>
 
     <div class="tab" id="tab-term" hidden>

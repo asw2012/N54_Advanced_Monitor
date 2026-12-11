@@ -170,6 +170,12 @@ class DemoTransport {
     if (cmd.startsWith('ATSH')) this.hdr = cmd.slice(4);
     const bcast = !this.hdr || this.hdr === (p29 ? 'DB33F1' : '7DF');
     const toDme = bcast || (!/nodme/.test(location.search) && this.hdr === (p29 ? 'DA10F1' : '7E0'));
+    if (cmd === 'ATZ' || cmd === 'ATWS') this.hdr = undefined;
+    if (this.hdr && /12F1$/.test(this.hdr) && /^(3E|1A)/.test(cmd)) {
+      const ok = /dmeok/.test(location.search);
+      const rr = !ok ? 'NO DATA' : cmd === '3E' ? '7E' : cmd === '1A80' ? '5A80' + [...'7551234'].map((c) => hex2(c.charCodeAt(0))).join('') : '7F1A12';
+      setTimeout(() => this.onData(rr + '\r\r>'), 20); return;
+    }
     if (cmd === 'ATZ' || cmd === 'ATWS') r = '\r\rELM327 v1.5';
     else if (cmd === 'ATI') r = 'ELM327 v1.5';
     else if (cmd === 'ATRV') r = (13.9 + Math.random() * 0.2).toFixed(1) + 'V';
@@ -276,7 +282,7 @@ const boostCapped = () => SRC.boost === 'MAP' && S.mapCap > 0 && V.map != null &
 const fails = {};
 
 // ---------------------------------------------------------------- connection lifecycle
-let tr = null, elm = null, running = false, wakeLock = null;
+let tr = null, elm = null, running = false, wakeLock = null, pollP = null;
 
 async function start(demo) {
   if (running || tr) { stop(); return; }
@@ -293,7 +299,7 @@ async function start(demo) {
     $('#btnConnect').textContent = 'Disconnect';
     $('#btnDemo').disabled = true;
     await getWake();
-    pollLoop();
+    pollP = pollLoop();
   } catch (e) {
     log('ERROR ' + e.message, 'err');
     if (e.name !== 'NotFoundError' && !/cancel/i.test(e.message)) toast(e.message, 6000);
@@ -471,6 +477,51 @@ async function pollLoop() {
   }
 }
 
+// ---------------------------------------------------------------- DME access test (read-only)
+const NRC = { '10': 'general reject', '11': 'service not supported', '12': 'sub-function not supported', '13': 'bad length',
+  '22': 'conditions not correct', '31': 'request out of range', '33': 'security access denied', '78': 'response pending' };
+async function dmeTest() {
+  const out = $('#dmeResult'); const say = (m) => { out.textContent += m + '\n'; log('[DME test] ' + m); };
+  out.textContent = '';
+  if (!elm || !running) { say('Connect to the car first (ignition on).'); return; }
+  $('#btnDmeTest').disabled = true;
+  running = false; await pollP; // pause gauges
+  setStatus('DME access test…', 'busy');
+  let heard = false, positive = false;
+  const tests = [['3E', 'tester present'], ['1A80', 'identify ECU'], ['1A90', 'read VIN']];
+  try {
+    for (const [req, what] of tests) {
+      const len = req.length / 2;
+      const hdr = hex2(0x80 + len) + '12F1'; // KWP2000 physical addressing: DME 0x12, tester 0xF1
+      await elm.send('ATSH' + hdr).catch(() => {});
+      const r = await elm.send(req, 3000).catch((e) => ['(' + e.message + ')']);
+      const raw = r.join(' ');
+      const hexs = r.map((l) => l.replace(/\s/g, '').toUpperCase()).join('');
+      const pos = hex2(parseInt(req.slice(0, 2), 16) + 0x40);
+      let verdict;
+      if (hexs.includes(pos)) {
+        heard = positive = true;
+        const data = toBytes(hexs.slice(hexs.indexOf(pos) + 2));
+        const ascii = data.map((c) => (c >= 32 && c < 127 ? String.fromCharCode(c) : '.')).join('');
+        verdict = 'YES, answered: ' + raw + (ascii.replace(/\./g, '').length > 3 ? '  "' + ascii + '"' : '');
+      } else if (/7F/.test(hexs) && hexs.includes('7F' + req.slice(0, 2))) {
+        heard = true;
+        const code = hexs.slice(hexs.indexOf('7F' + req.slice(0, 2)) + 4, hexs.indexOf('7F' + req.slice(0, 2)) + 6);
+        verdict = 'heard but refused: ' + raw + ' (' + (NRC[code] || 'code ' + code) + ')';
+      } else verdict = 'no answer: ' + (raw || '(empty)');
+      say(what + ' [' + hdr + ' ' + req + ']: ' + verdict);
+    }
+    say(positive ? 'RESULT: the DME answers BMW diagnostic requests through this adapter. Next step: identifiers for boost etc.'
+      : heard ? 'RESULT: the DME hears BMW requests but refused these. Promising: send this screenshot.'
+      : 'RESULT: no BMW diagnostic answers on this link at this adapter\'s speed.');
+  } finally {
+    say('Resetting adapter and resuming gauges…');
+    try { await initElm(); } catch (e) { say('Re-init failed: ' + e.message + '. Tap Disconnect, then Connect.'); }
+    $('#btnDmeTest').disabled = false;
+    if (elm) { running = true; pollP = pollLoop(); }
+  }
+}
+
 // ---------------------------------------------------------------- derived values, peaks, logging
 const boostKpa = () => (V.map == null ? null : V.map - V.baro);
 const boostTKpa = () => (V.boostT == null ? null : V.boostT - V.baro);
@@ -630,6 +681,7 @@ const TEMPLATE = [{
 }];
 
 $('#btnConnect').onclick = () => start(false);
+$('#btnDmeTest').onclick = dmeTest;
 $('#btnDemo').onclick = () => start(true);
 $('#btnRec').onclick = toggleRec;
 $('#btnPeaks').onclick = () => { resetPeaks(); toast('Peaks reset'); };
